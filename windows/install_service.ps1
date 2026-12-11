@@ -76,7 +76,7 @@ $EnvExamplePath = Join-Path $ProjectRoot ".env.example"
 if (-not (Test-Path $EnvPath)) {
     if (Test-Path $EnvExamplePath) {
         Copy-Item $EnvExamplePath $EnvPath
-        Write-Host "[WARN] .env was missing — copied .env.example to .env." -ForegroundColor Yellow
+        Write-Host "[WARN] .env was missing - copied .env.example to .env." -ForegroundColor Yellow
         Write-Host "       Make sure TELEGRAM_BOT_TOKEN and your AI API key are set in .env before relying on the bot." -ForegroundColor Yellow
     }
     else {
