@@ -34,6 +34,29 @@ function Assert-Administrator {
     }
 }
 
+function Test-PythonCandidate {
+    param(
+        [string]$ExePath,
+        [string[]]$PrefixArgs = @()
+    )
+    if (-not $ExePath -or -not (Test-Path $ExePath)) {
+        return $false
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $argsList = @($PrefixArgs) + @("-c", "import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)")
+        $null = & $ExePath @argsList 2>$null
+        return ($LASTEXITCODE -eq 0)
+    }
+    catch {
+        return $false
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Resolve-PythonCommand {
     param([string]$RequestedPython)
 
@@ -41,23 +64,43 @@ function Resolve-PythonCommand {
         if (-not (Test-Path $RequestedPython)) {
             throw "Specified Python executable not found: $RequestedPython"
         }
-        return @{ Exe = $RequestedPython; Args = @() }
+        return @{ Exe = [string]$RequestedPython; Args = @() }
     }
 
-    $pyCmd = Get-Command "py.exe" -ErrorAction SilentlyContinue
-    if ($pyCmd) {
-        $null = & $pyCmd.Source -3 --version 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            return @{ Exe = $pyCmd.Source; Args = @("-3") }
+    foreach ($cmd in @(Get-Command "py.exe" -All -ErrorAction SilentlyContinue)) {
+        $src = [string]$cmd.Source
+        if (Test-PythonCandidate -ExePath $src -PrefixArgs @("-3")) {
+            return @{ Exe = $src; Args = @("-3") }
         }
     }
 
-    $pythonCmd = Get-Command "python.exe" -ErrorAction SilentlyContinue
-    if ($pythonCmd -and ($pythonCmd.Source -notmatch "WindowsApps")) {
-        return @{ Exe = $pythonCmd.Source; Args = @() }
+    foreach ($cmd in @(Get-Command "python.exe" -All -ErrorAction SilentlyContinue)) {
+        $src = [string]$cmd.Source
+        if ($src -and ($src -notmatch "WindowsApps")) {
+            if (Test-PythonCandidate -ExePath $src) {
+                return @{ Exe = $src; Args = @() }
+            }
+        }
     }
 
-    throw "Python 3.12+ was not found on PATH. Install Python 3.12+ (with Add to PATH) or pass -PythonExe 'C:\Path\To\python.exe'."
+    $commonPaths = @(
+        "C:\Python314\python.exe",
+        "C:\Python313\python.exe",
+        "C:\Python312\python.exe",
+        "C:\Program Files\Python314\python.exe",
+        "C:\Program Files\Python313\python.exe",
+        "C:\Program Files\Python312\python.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python314\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe"),
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe")
+    )
+    foreach ($candidate in $commonPaths) {
+        if (Test-PythonCandidate -ExePath $candidate) {
+            return @{ Exe = [string]$candidate; Args = @() }
+        }
+    }
+
+    throw "Python 3.12+ was not found on PATH or standard directories. Install Python 3.12+ (with Add to PATH) or pass -PythonExe 'C:\Path\To\python.exe'."
 }
 
 function Escape-XmlValue {
@@ -67,7 +110,7 @@ function Escape-XmlValue {
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  BotAssistant - Windows BackgroundService Installer" -ForegroundColor Cyan
+Write-Host "  BotAssistant - Windows BackgroundService Installer (v2)" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -102,8 +145,8 @@ foreach ($pdfName in @("EgyptianHistory-Ar-EB-part1.pdf", "EgyptianHistory-Ar-EB
 if (-not (Test-Path $VenvPython)) {
     Write-Host "[1/6] Creating Python virtual environment in $VenvDir ..."
     $pyInfo = Resolve-PythonCommand -RequestedPython $PythonExe
-    $exe = $pyInfo.Exe
-    $prefixArgs = $pyInfo.Args
+    [string]$exe = $pyInfo.Exe
+    [string[]]$prefixArgs = @($pyInfo.Args)
     Write-Host "       Using Python: $exe"
 
     $checkArgs = @($prefixArgs) + @("-c", "import sys; print(sys.version.split()[0]); sys.exit(0 if sys.version_info >= (3, 12) else 1)")
