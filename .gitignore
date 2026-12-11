@@ -66,3 +66,9 @@ frontend/dist/
 
 # Alembic
 backend/alembic/versions/__pycache__/
+
+# Windows Service & Local Index/Logs
+logs/
+data/
+windows/BotAssistantService.exe
+windows/BotAssistantService.xml

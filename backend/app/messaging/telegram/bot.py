@@ -73,12 +73,14 @@ class TelegramBot(MessagingProvider):
 
         logger.info("Telegram bot initialized")
 
-    async def start(self) -> None:
-        """Start the bot (polling mode for development)."""
-        if not self._app:
+    async def start(self, *, force_polling: bool = False) -> None:
+        """Start the bot (polling mode or webhook mode)."""
+        if not self._app or not self._bot:
             return
 
-        if settings.telegram_use_polling:
+        use_polling = force_polling or settings.telegram_use_polling
+
+        if use_polling:
             logger.info("Starting Telegram bot in polling mode")
             try:
                 await self._bot.delete_webhook(drop_pending_updates=False)
@@ -86,10 +88,10 @@ class TelegramBot(MessagingProvider):
                 logger.warning(f"Error removing webhook for polling: {e}")
             await self._app.start()
             if self._app.updater:
-                await self._app.updater.start_polling(drop_pending_updates=True)
+                await self._app.updater.start_polling(drop_pending_updates=False)
         else:
             # Webhook mode — set webhook URL
-            base_url = settings.telegram_webhook_url.rstrip('/')
+            base_url = settings.telegram_webhook_url.rstrip("/")
             webhook_url = f"{base_url}/webhooks/telegram/{settings.telegram_webhook_secret}"
             await self._app.start()
             try:
@@ -107,11 +109,23 @@ class TelegramBot(MessagingProvider):
         if not self._app:
             return
 
-        if settings.telegram_use_polling and self._app.updater:
-            await self._app.updater.stop()
+        try:
+            if self._app.updater and self._app.updater.running:
+                await self._app.updater.stop()
+        except Exception as e:
+            logger.warning(f"Error stopping Telegram updater: {e}")
 
-        await self._app.stop()
-        await self._app.shutdown()
+        try:
+            if self._app.running:
+                await self._app.stop()
+        except Exception as e:
+            logger.warning(f"Error stopping Telegram application: {e}")
+
+        try:
+            await self._app.shutdown()
+        except Exception as e:
+            logger.warning(f"Error shutting down Telegram application: {e}")
+
         logger.info("Telegram bot stopped")
 
     async def send_message(self, user_id: str | int, text: str, **kwargs) -> None:
@@ -121,7 +135,7 @@ class TelegramBot(MessagingProvider):
         await self._bot.send_message(
             chat_id=int(user_id),
             text=text,
-            parse_mode=kwargs.get("parse_mode", "Markdown"),
+            parse_mode=kwargs.get("parse_mode", "HTML"),
         )
 
     async def send_typing_action(self, user_id: str | int) -> None:

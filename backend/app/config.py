@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
 
 
 class Settings(BaseSettings):
     """Central configuration — all values come from .env or environment."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(str(PROJECT_ROOT / ".env"), ".env"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -68,6 +73,15 @@ class Settings(BaseSettings):
     rag_chunk_size: int = 600
     rag_chunk_overlap: int = 75
 
+    # ── Primary Book Index & Windows Service ────────────────
+    book_pdf_dir: str = ""
+    book_pdf_files: str = "EgyptianHistory-Ar-EB-part1.pdf,EgyptianHistory-Ar-EB-part2.pdf"
+    book_index_cache_path: str = ""
+    book_top_k: int = 6
+    book_min_bm25_score: float = 2.5
+    standalone_mode: bool = False
+    log_dir: str = ""
+
     # ── Rate Limiting ───────────────────────────────────────
     rate_limit_student_per_minute: int = 10
     rate_limit_global_per_minute: int = 100
@@ -100,6 +114,10 @@ class Settings(BaseSettings):
     @property
     def max_file_size_bytes(self) -> int:
         return self.max_file_size_mb * 1024 * 1024
+
+    @property
+    def book_pdf_files_list(self) -> list[str]:
+        return [f.strip() for f in self.book_pdf_files.split(",") if f.strip()]
 
     @field_validator("app_log_level")
     @classmethod

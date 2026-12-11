@@ -1,0 +1,24 @@
+<service>
+  <id>BotAssistantBot</id>
+  <name>BotAssistant Telegram Bot</name>
+  <description>AI Egyptian History Telegram Bot Background Service (Polling Mode)</description>
+  <executable>{{PYTHON_EXE}}</executable>
+  <arguments>{{ARGUMENTS}}</arguments>
+  <workingdirectory>{{WORKING_DIR}}</workingdirectory>
+  <env name="PYTHONUTF8" value="1" />
+  <env name="PYTHONIOENCODING" value="utf-8" />
+  <env name="TELEGRAM_USE_POLLING" value="true" />
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+  <stoptimeout>20 sec</stoptimeout>
+  <stopparentprocessfirst>true</stopparentprocessfirst>
+  <onfailure action="restart" delay="10 sec" />
+  <onfailure action="restart" delay="30 sec" />
+  <onfailure action="restart" delay="60 sec" />
+  <resetfailure>1 hour</resetfailure>
+  <logpath>{{LOG_DIR}}</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>8</keepFiles>
+  </log>
+</service>

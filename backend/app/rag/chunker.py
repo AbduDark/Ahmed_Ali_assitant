@@ -34,11 +34,17 @@ class TextChunker:
     ):
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
-        self._encoder = tiktoken.get_encoding(encoding_name)
+        try:
+            self._encoder = tiktoken.get_encoding(encoding_name)
+        except Exception as e:
+            logger.warning(f"Failed to load tiktoken encoding '{encoding_name}', using word-based estimate: {e}")
+            self._encoder = None
 
     def _count_tokens(self, text: str) -> int:
         """Count tokens in text."""
-        return len(self._encoder.encode(text))
+        if self._encoder is not None:
+            return len(self._encoder.encode(text))
+        return max(1, int(len(text.split()) * 1.5))
 
     def _split_into_sentences(self, text: str) -> list[str]:
         """Split text into sentences, respecting Arabic and English punctuation."""

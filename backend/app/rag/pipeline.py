@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass, field
 
@@ -13,7 +14,8 @@ from app.config import settings
 from app.core.logging import get_logger
 from app.models.ai_usage import AIUsageLog
 from app.models.instruction import TeacherInstruction
-from app.rag.citation import extract_citation_data, format_citations
+from app.rag.book_index import get_book_index, tokenize_arabic
+from app.rag.citation import extract_citation_data
 from app.rag.embedder import EmbeddingService
 from app.rag.prompt_builder import PromptBuilder
 from app.rag.retriever import HybridRetriever, RetrievedChunk
@@ -70,10 +72,26 @@ class RAGPipeline:
             self._retriever = HybridRetriever(embedding_service)
         return self._retriever
 
+    @staticmethod
+    def _build_retrieval_query(
+        question: str,
+        conversation_history: list[dict] | None,
+    ) -> str:
+        """Augment short follow-up questions with the previous student question for retrieval."""
+        if len(tokenize_arabic(question)) >= 4 or not conversation_history:
+            return question
+
+        for msg in reversed(conversation_history):
+            if msg.get("role") == "user" and msg.get("content"):
+                prev = str(msg["content"]).strip()
+                if prev and prev != question:
+                    return f"{prev} {question}"
+        return question
+
     async def answer(
         self,
         question: str,
-        db: AsyncSession,
+        db: AsyncSession | None = None,
         *,
         student_id: str | None = None,
         conversation_history: list[dict] | None = None,
@@ -82,28 +100,49 @@ class RAGPipeline:
         unit_id: str | None = None,
         lesson_id: str | None = None,
     ) -> RAGResponse:
-        """Process a student question through the full RAG pipeline."""
+        """Process a student question through the book-first RAG pipeline."""
         start_time = time.monotonic()
 
         try:
-            # Step 1: Retrieve relevant chunks
-            retriever = self._get_retriever()
-            retrieval_result = await retriever.retrieve(
-                question, db,
-                subject_id=subject_id,
-                unit_id=unit_id,
-                lesson_id=lesson_id,
+            retrieval_query = self._build_retrieval_query(question, conversation_history)
+
+            # Step 1a: Search the primary curriculum PDF book FIRST
+            book_chunks = await asyncio.to_thread(
+                get_book_index().search,
+                retrieval_query,
+                top_k=settings.book_top_k,
             )
 
-            # Step 2: Load teacher instructions
-            teacher_instructions = await self._load_instructions(db)
+            # Step 1b: Optionally retrieve DB supporting chunks, corrections, and instructions
+            db_chunks: list[RetrievedChunk] = []
+            corrections: list[dict] = []
+            teacher_instructions: list[str] = []
 
-            # Step 3: Build prompt
+            if db is not None:
+                try:
+                    retriever = self._get_retriever()
+                    retrieval_result = await retriever.retrieve(
+                        retrieval_query,
+                        db,
+                        subject_id=subject_id,
+                        unit_id=unit_id,
+                        lesson_id=lesson_id,
+                        exclude_filenames=settings.book_pdf_files_list,
+                    )
+                    db_chunks = retrieval_result.chunks
+                    corrections = retrieval_result.corrections
+                    teacher_instructions = await self._load_instructions(db)
+                except Exception as db_err:
+                    logger.warning(f"Database retrieval skipped/failed: {db_err}")
+
+            all_chunks = book_chunks + db_chunks
+
+            # Step 3: Build prompt (book chunks first, supporting references as fallback)
             messages = self.prompt_builder.build(
                 question,
-                retrieved_chunks=retrieval_result.chunks,
+                retrieved_chunks=all_chunks,
                 teacher_instructions=teacher_instructions,
-                teacher_corrections=retrieval_result.corrections,
+                teacher_corrections=corrections,
                 conversation_history=conversation_history,
                 conversation_summary=conversation_summary,
             )
@@ -115,13 +154,13 @@ class RAGPipeline:
             # Step 5: Validate answer
             validated_answer, confidence, is_grounded = self.validator.validate(
                 ai_response.content,
-                retrieval_result.chunks,
+                all_chunks,
                 question,
             )
 
-            # Step 6: Format citations
-            citations_text = format_citations(retrieval_result.chunks) if is_grounded else ""
-            citations_data = extract_citation_data(retrieval_result.chunks) if is_grounded else []
+            # Step 6: Never output citations text to Telegram; keep internal citation data if DB active
+            citations_text = ""
+            citations_data = extract_citation_data(all_chunks) if (is_grounded and db is not None) else []
 
             # Step 7: Prepare retrieved chunks data for storage
             retrieved_chunks_data = [
@@ -132,22 +171,23 @@ class RAGPipeline:
                     "reference_title": chunk.reference_title,
                     "page_number": chunk.page_number,
                 }
-                for chunk in retrieval_result.chunks
+                for chunk in all_chunks
             ]
 
             latency_ms = int((time.monotonic() - start_time) * 1000)
 
-            # Step 8: Log AI usage
-            await self._log_usage(
-                db,
-                provider=ai_response.provider,
-                model=ai_response.model,
-                input_tokens=ai_response.input_tokens,
-                output_tokens=ai_response.output_tokens,
-                latency_ms=latency_ms,
-                student_id=student_id,
-                status="success",
-            )
+            # Step 8: Log AI usage when DB session is available
+            if db is not None:
+                await self._log_usage(
+                    db,
+                    provider=ai_response.provider,
+                    model=ai_response.model,
+                    input_tokens=ai_response.input_tokens,
+                    output_tokens=ai_response.output_tokens,
+                    latency_ms=latency_ms,
+                    student_id=student_id,
+                    status="success",
+                )
 
             return RAGResponse(
                 answer=validated_answer,
@@ -168,23 +208,24 @@ class RAGPipeline:
             latency_ms = int((time.monotonic() - start_time) * 1000)
             logger.error(f"RAG pipeline failed: {e}")
 
-            try:
-                await db.rollback()
-            except Exception:
-                pass
+            if db is not None:
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
 
-            # Log the failure
-            await self._log_usage(
-                db,
-                provider="unknown",
-                model="unknown",
-                input_tokens=0,
-                output_tokens=0,
-                latency_ms=latency_ms,
-                student_id=student_id,
-                status="error",
-                error=str(e),
-            )
+                # Log the failure
+                await self._log_usage(
+                    db,
+                    provider="unknown",
+                    model="unknown",
+                    input_tokens=0,
+                    output_tokens=0,
+                    latency_ms=latency_ms,
+                    student_id=student_id,
+                    status="error",
+                    error=str(e),
+                )
 
             # Return friendly error message
             return RAGResponse(

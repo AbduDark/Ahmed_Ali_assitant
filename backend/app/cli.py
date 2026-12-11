@@ -236,10 +236,30 @@ async def seed_pdfs() -> None:
     print("=" * 50 + "\n")
 
 
+async def build_book_index(rebuild: bool = False) -> None:
+    """Build or verify the local BM25 index for the primary curriculum PDF book."""
+    from app.rag.book_index import get_book_index
+
+    index = get_book_index()
+    print("\n" + "=" * 50)
+    print("📚 Indexing Primary Curriculum Book PDFs...")
+    stats = index.ensure_loaded(force_rebuild=rebuild)
+    print(f"   Files:        {', '.join(stats.get('files', [])) or 'None found'}")
+    print(f"   Total Pages:  {stats.get('total_pages', 0)}")
+    print(f"   Total Chunks: {stats.get('total_chunks', 0)}")
+    print(f"   From Cache:   {stats.get('from_cache', False)}")
+    if stats.get("cache_path"):
+        print(f"   Cache Path:   {stats['cache_path']}")
+
+    sample_hits = index.search("نعرمر", top_k=2)
+    print(f"   Sample Search ('نعرمر'): {len(sample_hits)} matches")
+    print("=" * 50 + "\n")
+
+
 def main():
     setup_logging()
     if len(sys.argv) < 2:
-        print("Usage: python -m app.cli <create-admin|bot-info|set-webhook|seed-pdfs>")
+        print("Usage: python -m app.cli <create-admin|bot-info|set-webhook|seed-pdfs|build-book-index>")
         sys.exit(1)
 
     cmd = sys.argv[1].lower()
@@ -258,6 +278,9 @@ def main():
         asyncio.run(set_webhook(custom_url))
     elif cmd in ("seed-pdfs", "seed-references"):
         asyncio.run(seed_pdfs())
+    elif cmd in ("build-book-index", "book-index"):
+        rebuild = "--rebuild" in sys.argv[2:] or "-r" in sys.argv[2:]
+        asyncio.run(build_book_index(rebuild=rebuild))
     else:
         print(f"Unknown command: {cmd}")
         sys.exit(1)

@@ -36,23 +36,13 @@ class AnswerValidator:
         Returns:
             (final_answer, confidence_score, is_grounded)
         """
-        # If no chunks were retrieved, the answer relies on LLM general knowledge
+        # If no chunks were retrieved, the answer relies on supporting references / model knowledge
         if not retrieved_chunks:
-            logger.info("No chunks retrieved — answering from model knowledge")
-            return answer, 0.75, False
+            logger.info("No book chunks retrieved — answering from supporting references")
+            return answer, 0.70, False
 
         # Calculate confidence based on retrieval quality
         confidence = self._calculate_confidence(retrieved_chunks)
-
-        # Check if the answer seems to acknowledge lack of information
-        acknowledges_uncertainty = self._check_uncertainty_acknowledgment(answer)
-
-        if confidence < self.confidence_threshold and not acknowledges_uncertainty:
-            logger.warning(
-                f"Low confidence ({confidence:.2f}) — using fallback message"
-            )
-            return LOW_CONFIDENCE_MSG_AR, confidence, False
-
         return answer, confidence, True
 
     def _calculate_confidence(self, chunks: list[RetrievedChunk]) -> float:

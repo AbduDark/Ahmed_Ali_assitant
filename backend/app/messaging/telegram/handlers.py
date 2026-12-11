@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import html
+import time
 from datetime import datetime, timezone
 
 from sqlalchemy import select
@@ -17,6 +19,7 @@ from telegram import (
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import ContextTypes
 
+from app.config import settings
 from app.core.logging import get_logger
 from app.core.rate_limiter import RateLimiter
 from app.database import async_session_factory
@@ -24,8 +27,10 @@ from app.messaging.telegram.formatter import (
     format_error_message,
     format_help_message,
     format_welcome_message,
-    truncate_message,
+    markdown_to_telegram_html,
     split_message,
+    strip_markdown_to_plain,
+    strip_reference_blocks,
 )
 from app.models.conversation import Conversation, Message, MessageRole
 from app.models.student import Student
@@ -36,6 +41,51 @@ logger = get_logger(__name__)
 
 # Shared RAG pipeline instance
 _rag_pipeline: RAGPipeline | None = None
+
+# Standalone mode fallback state (used when PostgreSQL/Redis are not running)
+_standalone_mode: bool = settings.standalone_mode
+_memory_conversations: dict[int, list[dict]] = {}
+_memory_rate_limits: dict[int, list[float]] = {}
+_MAX_MEMORY_USERS = 5000
+
+
+def set_standalone_mode(enabled: bool) -> None:
+    """Enable or disable standalone (no-DB/no-Redis) mode."""
+    global _standalone_mode
+    _standalone_mode = enabled
+
+
+def is_standalone_mode() -> bool:
+    """Return whether standalone mode is active."""
+    return _standalone_mode
+
+
+def _check_memory_rate_limit(user_id: int) -> bool:
+    """Return True if within per-student sliding-window limit, False if exceeded."""
+    now = time.monotonic()
+    window_start = now - 60.0
+    timestamps = [t for t in _memory_rate_limits.get(user_id, []) if t > window_start]
+    if len(timestamps) >= settings.rate_limit_student_per_minute:
+        _memory_rate_limits[user_id] = timestamps
+        return False
+    timestamps.append(now)
+    _memory_rate_limits[user_id] = timestamps
+    if len(_memory_rate_limits) > _MAX_MEMORY_USERS:
+        oldest_key = next(iter(_memory_rate_limits))
+        _memory_rate_limits.pop(oldest_key, None)
+    return True
+
+
+def _append_memory_history(user_id: int, question: str, answer: str) -> None:
+    """Store recent conversation turns in memory for standalone follow-up context."""
+    history = _memory_conversations.setdefault(user_id, [])
+    history.append({"role": "user", "content": question})
+    history.append({"role": "assistant", "content": answer})
+    if len(history) > 6:
+        _memory_conversations[user_id] = history[-6:]
+    if len(_memory_conversations) > _MAX_MEMORY_USERS:
+        oldest_key = next(iter(_memory_conversations))
+        _memory_conversations.pop(oldest_key, None)
 
 
 def get_rag_pipeline() -> RAGPipeline:
@@ -92,14 +142,18 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     user = update.effective_user
-    async with async_session_factory() as db:
-        student = await _get_or_create_student(db, user)
-        await db.commit()
+    if not is_standalone_mode():
+        try:
+            async with async_session_factory() as db:
+                await _get_or_create_student(db, user)
+                await db.commit()
+        except Exception as db_err:
+            logger.warning(f"Database unavailable in /start handler, continuing without DB: {db_err}")
 
     welcome_text = format_welcome_message(user.first_name or "طالب")
     await update.message.reply_text(
         welcome_text,
-        parse_mode=ParseMode.MARKDOWN,
+        parse_mode=ParseMode.HTML,
         reply_markup=QUICK_MENU_KEYBOARD,
     )
     logger.info(f"Student started bot: {user.id} ({user.first_name})")
@@ -111,7 +165,7 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     await update.message.reply_text(
         format_help_message(),
-        parse_mode=ParseMode.MARKDOWN,
+        parse_mode=ParseMode.HTML,
         reply_markup=QUICK_MENU_KEYBOARD,
     )
 
@@ -121,33 +175,40 @@ async def subjects_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not update.message:
         return
 
-    async with async_session_factory() as db:
-        result = await db.execute(
-            select(Subject).where(Subject.is_active.is_(True))
-        )
-        subjects = result.scalars().all()
+    subjects = []
+    if not is_standalone_mode():
+        try:
+            async with async_session_factory() as db:
+                result = await db.execute(
+                    select(Subject).where(Subject.is_active.is_(True))
+                )
+                subjects = result.scalars().all()
+        except Exception as db_err:
+            logger.warning(f"Database unavailable in /subjects handler: {db_err}")
 
     if not subjects:
         await update.message.reply_text(
-            "📚 **المواد الدراسية:**\n\nلا توجد مواد مضافة حالياً في النظام.\nيمكنك طرح سؤالك في التاريخ مباشرة وسأساعدك! 🎓",
-            parse_mode=ParseMode.MARKDOWN,
+            "📚 <b>المواد الدراسية:</b>\n\n"
+            "• <b>التاريخ المصري</b> (المنهج الدراسي المعتمد)\n\n"
+            "يمكنك طرح سؤالك في التاريخ مباشرة وسأساعدك! 🎓",
+            parse_mode=ParseMode.HTML,
             reply_markup=QUICK_MENU_KEYBOARD,
         )
         return
 
-    text = "📚 **المواد الدراسية المتاحة:**\n\n"
+    text = "📚 <b>المواد الدراسية المتاحة:</b>\n\n"
     for subj in subjects:
-        text += f"• **{subj.name_ar}**"
+        text += f"• <b>{html.escape(subj.name_ar)}</b>"
         if subj.name_en:
-            text += f" ({subj.name_en})"
+            text += f" ({html.escape(subj.name_en)})"
         if subj.description:
-            text += f" - {subj.description}"
+            text += f" - {html.escape(subj.description)}"
         text += "\n"
 
-    text += "\n💡 *اكتب سؤالك عن أي درس أو مفهوم وسأجيبك فوراً!*"
+    text += "\n💡 <i>اكتب سؤالك عن أي درس أو مفهوم وسأجيبك فوراً!</i>"
     await update.message.reply_text(
         text,
-        parse_mode=ParseMode.MARKDOWN,
+        parse_mode=ParseMode.HTML,
         reply_markup=QUICK_MENU_KEYBOARD,
     )
 
@@ -158,16 +219,21 @@ async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     user = update.effective_user
-    async with async_session_factory() as db:
-        student = await _get_or_create_student(db, user)
-        # Archive current conversation
-        result = await db.execute(
-            select(Conversation)
-            .where(Conversation.student_id == student.id, Conversation.is_active.is_(True))
-        )
-        for conv in result.scalars().all():
-            conv.is_active = False
-        await db.commit()
+    _memory_conversations.pop(user.id, None)
+
+    if not is_standalone_mode():
+        try:
+            async with async_session_factory() as db:
+                student = await _get_or_create_student(db, user)
+                result = await db.execute(
+                    select(Conversation)
+                    .where(Conversation.student_id == student.id, Conversation.is_active.is_(True))
+                )
+                for conv in result.scalars().all():
+                    conv.is_active = False
+                await db.commit()
+        except Exception as db_err:
+            logger.warning(f"Database unavailable in /cancel handler: {db_err}")
 
     await update.message.reply_text(
         "✨ تم بدء جلسة محادثة جديدة بنجاح! تفضل بطرح سؤالك الجديد. 🎓",
@@ -200,23 +266,30 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
             ])
         )
     elif data == "btn_subjects":
-        # Send subjects list
-        async with async_session_factory() as db:
-            result = await db.execute(select(Subject).where(Subject.is_active.is_(True)))
-            subjects = result.scalars().all()
+        subjects = []
+        if not is_standalone_mode():
+            try:
+                async with async_session_factory() as db:
+                    result = await db.execute(select(Subject).where(Subject.is_active.is_(True)))
+                    subjects = result.scalars().all()
+            except Exception as db_err:
+                logger.warning(f"Database unavailable in btn_subjects: {db_err}")
 
         if not subjects:
-            await query.message.reply_text("📚 لا توجد مواد مضافة حالياً. يمكنك طرح سؤالك مباشرة!")
+            await query.message.reply_text(
+                "📚 <b>المواد الدراسية:</b>\n\n• <b>التاريخ المصري</b>\n\nاكتب سؤالك وسأساعدك!",
+                parse_mode=ParseMode.HTML,
+            )
             return
 
-        text = "📚 **المواد الدراسية المتاحة:**\n\n"
+        text = "📚 <b>المواد الدراسية المتاحة:</b>\n\n"
         for subj in subjects:
-            text += f"• **{subj.name_ar}**\n"
+            text += f"• <b>{html.escape(subj.name_ar)}</b>\n"
         text += "\nاكتب سؤالك وسأساعدك!"
-        await query.message.reply_text(text, parse_mode=ParseMode.MARKDOWN)
+        await query.message.reply_text(text, parse_mode=ParseMode.HTML)
 
     elif data == "btn_help":
-        await query.message.reply_text(format_help_message(), parse_mode=ParseMode.MARKDOWN)
+        await query.message.reply_text(format_help_message(), parse_mode=ParseMode.HTML)
 
 
 # ── Message Handler ──────────────────────────────────────────
@@ -250,116 +323,137 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     stop_typing_event = asyncio.Event()
     typing_task = asyncio.create_task(_keep_typing(update.message.chat, stop_typing_event))
 
-    async with async_session_factory() as db:
-        try:
-            # Get or create student
-            student = await _get_or_create_student(db, user)
+    try:
+        rag = get_rag_pipeline()
+        answer_text = ""
 
-            # Check rate limit
+        if not is_standalone_mode():
             try:
-                from app.dependencies import _redis_pool
-                if _redis_pool:
-                    rate_limiter = RateLimiter(_redis_pool)
-                    await rate_limiter.check_student_limit(student.id)
-            except Exception as rate_err:
-                if "429" in str(type(rate_err).__name__) or "RateLimit" in str(type(rate_err).__name__):
-                    stop_typing_event.set()
-                    await typing_task
-                    await update.message.reply_text(format_error_message("rate_limit"))
-                    return
-                logger.warning(f"Rate limit check failed: {rate_err}")
+                async with async_session_factory() as db:
+                    try:
+                        student = await _get_or_create_student(db, user)
 
-            # Get or create active conversation
-            conversation = await _get_or_create_conversation(db, student.id)
+                        # Check rate limit (Redis if available, else in-memory)
+                        try:
+                            from app.dependencies import _redis_pool
+                            if _redis_pool:
+                                rate_limiter = RateLimiter(_redis_pool)
+                                await rate_limiter.check_student_limit(student.id)
+                            elif not _check_memory_rate_limit(user.id):
+                                stop_typing_event.set()
+                                await typing_task
+                                await update.message.reply_text(format_error_message("rate_limit"))
+                                return
+                        except Exception as rate_err:
+                            if "429" in str(type(rate_err).__name__) or "RateLimit" in str(type(rate_err).__name__):
+                                stop_typing_event.set()
+                                await typing_task
+                                await update.message.reply_text(format_error_message("rate_limit"))
+                                return
+                            logger.warning(f"Rate limit check failed: {rate_err}")
 
-            # Load recent conversation history
-            conv_history = await _load_conversation_history(db, conversation.id)
+                        conversation = await _get_or_create_conversation(db, student.id)
+                        conv_history = await _load_conversation_history(db, conversation.id)
 
-            # Save student message
-            student_msg = Message(
-                conversation_id=conversation.id,
-                role="student",
-                content=question,
-            )
-            db.add(student_msg)
+                        student_msg = Message(
+                            conversation_id=conversation.id,
+                            role="student",
+                            content=question,
+                        )
+                        db.add(student_msg)
 
-            # Run RAG pipeline
-            rag = get_rag_pipeline()
+                        response = await rag.answer(
+                            question,
+                            db,
+                            student_id=student.id,
+                            conversation_history=conv_history,
+                            conversation_summary=conversation.summary,
+                        )
+                        answer_text = response.answer
+
+                        assistant_msg = Message(
+                            conversation_id=conversation.id,
+                            role="assistant",
+                            content=response.answer,
+                            retrieved_chunks=response.retrieved_chunks,
+                            citations=response.citations_data,
+                            response_time_ms=response.latency_ms,
+                            input_tokens=response.input_tokens,
+                            output_tokens=response.output_tokens,
+                            ai_provider=response.provider,
+                            ai_model=response.model,
+                            confidence_score=response.confidence,
+                        )
+                        db.add(assistant_msg)
+
+                        conversation.message_count += 2
+                        if not conversation.title:
+                            conversation.title = question[:100]
+
+                        student.last_seen_at = datetime.now(timezone.utc)
+                        await db.commit()
+                    except Exception:
+                        try:
+                            await db.rollback()
+                        except Exception:
+                            pass
+                        raise
+            except Exception as db_err:
+                logger.warning(f"Database path unavailable, switching to standalone memory path: {db_err}")
+                answer_text = ""
+
+        if not answer_text:
+            # Standalone path (no DB required)
+            if not _check_memory_rate_limit(user.id):
+                stop_typing_event.set()
+                await typing_task
+                await update.message.reply_text(format_error_message("rate_limit"))
+                return
+
+            conv_history = list(_memory_conversations.get(user.id, []))
             response = await rag.answer(
                 question,
-                db,
-                student_id=student.id,
+                None,
                 conversation_history=conv_history,
-                conversation_summary=conversation.summary,
             )
+            answer_text = response.answer
+            _append_memory_history(user.id, question, answer_text)
 
-            # Stop typing task
-            stop_typing_event.set()
-            await typing_task
+        # Stop typing task
+        stop_typing_event.set()
+        await typing_task
 
-            # Build full response text
-            full_response = response.answer
-            if response.citations_text:
-                full_response += "\n\n" + response.citations_text
+        # Strip any reference/citation blocks and convert Markdown to clean Telegram HTML
+        cleaned_answer = strip_reference_blocks(answer_text)
+        chunks = split_message(cleaned_answer, max_length=3500)
 
-            # Save assistant message
-            assistant_msg = Message(
-                conversation_id=conversation.id,
-                role="assistant",
-                content=response.answer,
-                retrieved_chunks=response.retrieved_chunks,
-                citations=response.citations_data,
-                response_time_ms=response.latency_ms,
-                input_tokens=response.input_tokens,
-                output_tokens=response.output_tokens,
-                ai_provider=response.provider,
-                ai_model=response.model,
-                confidence_score=response.confidence,
-            )
-            db.add(assistant_msg)
-
-            # Update conversation
-            conversation.message_count += 2
-            if not conversation.title:
-                conversation.title = question[:100]
-
-            # Update student last seen
-            student.last_seen_at = datetime.now(timezone.utc)
-
-            await db.commit()
-
-            # Send response in chunks (to support long answers without truncation)
-            chunks = split_message(full_response)
-            for i, chunk in enumerate(chunks):
-                is_last = (i == len(chunks) - 1)
-                reply_markup = get_answer_inline_keyboard() if is_last else None
-                try:
-                    await update.message.reply_text(
-                        chunk,
-                        parse_mode=ParseMode.MARKDOWN,
-                        reply_markup=reply_markup,
-                    )
-                except Exception as md_err:
-                    logger.warning(
-                        f"Markdown parsing failed on chunk {i+1}/{len(chunks)}: {md_err}. Sending as plain text."
-                    )
-                    await update.message.reply_text(
-                        chunk,
-                        reply_markup=reply_markup,
-                    )
-
-        except Exception as e:
-            stop_typing_event.set()
-            await typing_task
-            logger.error(f"Error processing message from {user.id}: {e}")
+        for i, chunk in enumerate(chunks):
+            is_last = (i == len(chunks) - 1)
+            reply_markup = get_answer_inline_keyboard() if is_last else None
+            html_chunk = markdown_to_telegram_html(chunk)
             try:
-                await db.rollback()
-            except Exception:
-                pass
-            await update.message.reply_text(
-                format_error_message("general"),
-                reply_markup=QUICK_MENU_KEYBOARD,
-            )
+                await update.message.reply_text(
+                    html_chunk,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                )
+            except Exception as html_err:
+                logger.warning(
+                    f"HTML formatting failed on chunk {i+1}/{len(chunks)}: {html_err}. Sending plain text."
+                )
+                await update.message.reply_text(
+                    strip_markdown_to_plain(chunk),
+                    reply_markup=reply_markup,
+                )
+
+    except Exception as e:
+        stop_typing_event.set()
+        await typing_task
+        logger.error(f"Error processing message from {user.id}: {e}")
+        await update.message.reply_text(
+            format_error_message("general"),
+            reply_markup=QUICK_MENU_KEYBOARD,
+        )
 
 
 # ── Helper Functions ─────────────────────────────────────────

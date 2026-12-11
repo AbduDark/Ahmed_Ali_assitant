@@ -12,6 +12,7 @@ from app.core.logging import get_logger
 from app.models.chunk import ReferenceChunk
 from app.models.correction import TeacherCorrection
 from app.models.reference import Reference, ReferenceStatus
+from app.rag.book_index import tokenize_arabic
 from app.rag.embedder import EmbeddingService
 
 logger = get_logger(__name__)
@@ -65,6 +66,7 @@ class HybridRetriever:
         unit_id: str | None = None,
         lesson_id: str | None = None,
         similarity_threshold: float | None = None,
+        exclude_filenames: list[str] | None = None,
     ) -> RetrievalResult:
         """
         Perform hybrid retrieval for a query.
@@ -75,15 +77,17 @@ class HybridRetriever:
         threshold = similarity_threshold or settings.rag_similarity_threshold
 
         # Run searches
-        if self.embedding_service.provider is not None:
+        if self.embedding_service and self.embedding_service.provider is not None:
             query_embedding = await self.embedding_service.embed_query(query)
-            vector_results = await self._vector_search(
+            raw_vector_results = await self._vector_search(
                 query_embedding, db,
                 top_k=top_k * 2,
                 subject_id=subject_id,
                 unit_id=unit_id,
                 lesson_id=lesson_id,
+                exclude_filenames=exclude_filenames,
             )
+            vector_results = [c for c in raw_vector_results if c.score >= threshold]
             corrections = await self._find_corrections(
                 query_embedding, db, top_k=3
             )
@@ -97,19 +101,19 @@ class HybridRetriever:
             subject_id=subject_id,
             unit_id=unit_id,
             lesson_id=lesson_id,
+            exclude_filenames=exclude_filenames,
         )
 
         # Merge with RRF if we have vector results, else use keyword results
         if vector_results:
             merged = self._reciprocal_rank_fusion(vector_results, keyword_results)
         else:
-            merged = keyword_results
+            merged = [
+                c for c in keyword_results
+                if c.score >= 0.01
+            ]
 
-        # Apply threshold and limit
-        filtered = [
-            chunk for chunk in merged
-            if chunk.score >= (threshold if vector_results else 0.01)
-        ][:top_k]
+        filtered = merged[:top_k]
 
         logger.info(
             f"Retrieved {len(filtered)} chunks "
@@ -132,6 +136,7 @@ class HybridRetriever:
         subject_id: str | None = None,
         unit_id: str | None = None,
         lesson_id: str | None = None,
+        exclude_filenames: list[str] | None = None,
     ) -> list[RetrievedChunk]:
         """Cosine similarity search using pgvector."""
         # Build the query with cosine distance
@@ -163,6 +168,10 @@ class HybridRetriever:
             query = query.where(Reference.unit_id == unit_id)
         if lesson_id:
             query = query.where(Reference.lesson_id == lesson_id)
+        if exclude_filenames:
+            query = query.where(
+                Reference.file_name.is_(None) | ~Reference.file_name.in_(exclude_filenames)
+            )
 
         result = await db.execute(query)
         rows = result.all()
@@ -201,11 +210,15 @@ class HybridRetriever:
         subject_id: str | None = None,
         unit_id: str | None = None,
         lesson_id: str | None = None,
+        exclude_filenames: list[str] | None = None,
     ) -> list[RetrievedChunk]:
         """Full-text keyword search using PostgreSQL tsvector."""
-        # Use plainto_tsquery for simple query parsing
-        # Support both Arabic and English
-        ts_query = func.plainto_tsquery("simple", query)
+        tokens = tokenize_arabic(query, remove_stopwords=True)
+        if tokens:
+            ts_expr = " | ".join(tokens[:12])
+            ts_query = func.to_tsquery("simple", ts_expr)
+        else:
+            ts_query = func.plainto_tsquery("simple", query)
 
         query_stmt = (
             select(
@@ -235,6 +248,10 @@ class HybridRetriever:
             query_stmt = query_stmt.where(Reference.unit_id == unit_id)
         if lesson_id:
             query_stmt = query_stmt.where(Reference.lesson_id == lesson_id)
+        if exclude_filenames:
+            query_stmt = query_stmt.where(
+                Reference.file_name.is_(None) | ~Reference.file_name.in_(exclude_filenames)
+            )
 
         result = await db.execute(query_stmt)
         rows = result.all()
@@ -266,30 +283,37 @@ class HybridRetriever:
         vector_results: list[RetrievedChunk],
         keyword_results: list[RetrievedChunk],
     ) -> list[RetrievedChunk]:
-        """Merge results using Reciprocal Rank Fusion (RRF)."""
+        """Merge results using Reciprocal Rank Fusion (RRF) with normalized [0, 1] scores."""
         scores: dict[str, float] = {}
+        orig_scores: dict[str, float] = {}
         chunk_map: dict[str, RetrievedChunk] = {}
 
         # Score vector results
         for rank, chunk in enumerate(vector_results, start=1):
             rrf_score = 1.0 / (self.RRF_K + rank)
-            scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0) + rrf_score
+            scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0.0) + rrf_score
+            orig_scores[chunk.chunk_id] = max(orig_scores.get(chunk.chunk_id, 0.0), chunk.score)
             chunk_map[chunk.chunk_id] = chunk
 
         # Score keyword results
         for rank, chunk in enumerate(keyword_results, start=1):
             rrf_score = 1.0 / (self.RRF_K + rank)
-            scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0) + rrf_score
+            scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0.0) + rrf_score
             if chunk.chunk_id not in chunk_map:
                 chunk_map[chunk.chunk_id] = chunk
+                orig_scores[chunk.chunk_id] = min(0.75, 0.5 + chunk.score * 0.25)
 
-        # Sort by combined score
+        if not scores:
+            return []
+
+        max_rrf = max(scores.values()) or 1.0
         sorted_ids = sorted(scores.keys(), key=lambda x: scores[x], reverse=True)
 
         results = []
         for chunk_id in sorted_ids:
             chunk = chunk_map[chunk_id]
-            chunk.score = scores[chunk_id]
+            normalized_rrf = 0.5 + 0.45 * (scores[chunk_id] / max_rrf)
+            chunk.score = round(min(1.0, max(orig_scores.get(chunk_id, 0.0), normalized_rrf)), 4)
             results.append(chunk)
 
         return results

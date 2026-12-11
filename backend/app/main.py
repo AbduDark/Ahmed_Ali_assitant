@@ -10,6 +10,7 @@ Handles:
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -29,10 +30,24 @@ async def lifespan(app: FastAPI):
     setup_logging()
     logger.info(f"Starting {settings.app_name} ({settings.app_env})")
 
-    # Initialize Redis
+    # Initialize Redis (optional — fallback gracefully if unavailable)
     from app.dependencies import init_redis
-    await init_redis()
-    logger.info("Redis connected")
+    try:
+        await init_redis()
+        logger.info("Redis connected")
+    except Exception as e:
+        logger.warning(f"Redis initialization failed (continuing without Redis): {e}")
+
+    # Preload primary curriculum book index
+    from app.rag.book_index import get_book_index
+    try:
+        stats = await asyncio.to_thread(get_book_index().ensure_loaded)
+        logger.info(
+            f"Primary book index ready: {stats.get('total_chunks', 0)} chunks "
+            f"from {len(stats.get('files', []))} files"
+        )
+    except Exception as e:
+        logger.warning(f"Primary book index preload failed: {e}")
 
     # Initialize Telegram bot
     from app.messaging.telegram.bot import telegram_bot

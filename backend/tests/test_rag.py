@@ -10,7 +10,7 @@ from app.rag.validator import AnswerValidator, LOW_CONFIDENCE_MSG_AR
 
 
 def test_prompt_builder():
-    """Verify prompt builder builds structured messages with citations and rules."""
+    """Verify prompt builder prioritizes primary book chunks without leaking reference labels."""
     builder = PromptBuilder()
 
     chunks = [
@@ -18,10 +18,10 @@ def test_prompt_builder():
             chunk_id="c1",
             content="بنى الملك خوفو الهرم الأكبر في الجيزة.",
             score=0.92,
-            reference_id="r1",
-            reference_title="كتاب التاريخ للصف الأول الثانوي",
+            reference_id="book:EgyptianHistory-Ar-EB-part1.pdf",
+            reference_title="كتاب التاريخ المصري - الجزء الأول",
             page_number=45,
-            section="عصر بناة الأهرام",
+            metadata={"source_tier": "primary_book"},
         )
     ]
 
@@ -34,24 +34,42 @@ def test_prompt_builder():
     assert len(messages) == 2
     assert messages[0].role == "system"
     assert "أنت مساعد تعليمي ذكي" in messages[0].content
+    assert "ممنوع تماماً ذكر أسماء المراجع" in messages[0].content
     assert "اشرح بأسلوب مبسط" in messages[0].content
     assert messages[1].role == "user"
+    assert "محتوى الكتاب الأساسي" in messages[1].content
     assert "بنى الملك خوفو الهرم الأكبر" in messages[1].content
+    assert "EgyptianHistory-Ar-EB-part1.pdf" not in messages[1].content
+    assert "[مرجع" not in messages[1].content
     assert "سؤال الطالب: من بنى الهرم الأكبر؟" in messages[1].content
 
 
+def test_prompt_builder_fallback_when_no_book_chunks():
+    """Verify prompt builder switches to supporting references note when book has no matches."""
+    builder = PromptBuilder()
+
+    messages = builder.build(
+        question="من هو سقراط؟",
+        retrieved_chunks=[],
+    )
+
+    assert len(messages) == 2
+    assert "لم يتم العثور على فقرة مباشرة لهذا السؤال في الكتاب الأساسي" in messages[1].content
+    assert "المراجع التاريخية المساندة" in messages[1].content
+
+
 def test_answer_validator_no_chunks():
-    """Verify ungrounded queries return polite fallback message."""
+    """Verify fallback to supporting references returns the generated answer cleanly."""
     validator = AnswerValidator(confidence_threshold=0.5)
     answer, confidence, is_grounded = validator.validate(
-        answer="إجابة تم إنشاؤها بدون مراجع",
+        answer="إجابة تاريخية من المراجع المساندة",
         retrieved_chunks=[],
-        question="سؤال خارج المنهج",
+        question="سؤال مساند",
     )
 
     assert is_grounded is False
-    assert confidence == 0.0
-    assert answer == LOW_CONFIDENCE_MSG_AR
+    assert confidence == 0.70
+    assert answer == "إجابة تاريخية من المراجع المساندة"
 
 
 def test_citation_formatting():

@@ -23,3 +23,5 @@ def test_reciprocal_rank_fusion():
     assert len(merged) == 3
     # chunk-2 has 1/(60+2) + 1/(60+1) which is higher than chunk-1's 1/(60+1)
     assert merged[0].chunk_id == "chunk-2"
+    # Verify normalized RRF scores stay in a usable [0.5, 1.0] range
+    assert 0.5 <= merged[0].score <= 1.0
