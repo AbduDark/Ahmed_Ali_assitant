@@ -41,17 +41,20 @@ function Resolve-PythonCommand {
         if (-not (Test-Path $RequestedPython)) {
             throw "Specified Python executable not found: $RequestedPython"
         }
-        return @($RequestedPython)
+        return @{ Exe = $RequestedPython; Args = @() }
     }
 
     $pyCmd = Get-Command "py.exe" -ErrorAction SilentlyContinue
     if ($pyCmd) {
-        return @($pyCmd.Source, "-3")
+        $null = & $pyCmd.Source -3 --version 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            return @{ Exe = $pyCmd.Source; Args = @("-3") }
+        }
     }
 
     $pythonCmd = Get-Command "python.exe" -ErrorAction SilentlyContinue
     if ($pythonCmd -and ($pythonCmd.Source -notmatch "WindowsApps")) {
-        return @($pythonCmd.Source)
+        return @{ Exe = $pythonCmd.Source; Args = @() }
     }
 
     throw "Python 3.12+ was not found on PATH. Install Python 3.12+ (with Add to PATH) or pass -PythonExe 'C:\Path\To\python.exe'."
@@ -98,19 +101,19 @@ foreach ($pdfName in @("EgyptianHistory-Ar-EB-part1.pdf", "EgyptianHistory-Ar-EB
 # 3. Create / verify Python virtual environment
 if (-not (Test-Path $VenvPython)) {
     Write-Host "[1/6] Creating Python virtual environment in $VenvDir ..."
-    $pyInvocation = Resolve-PythonCommand -RequestedPython $PythonExe
-    $exe = $pyInvocation[0]
-    $prefixArgs = @()
-    if ($pyInvocation.Count -gt 1) {
-        $prefixArgs = $pyInvocation[1..($pyInvocation.Count - 1)]
-    }
+    $pyInfo = Resolve-PythonCommand -RequestedPython $PythonExe
+    $exe = $pyInfo.Exe
+    $prefixArgs = $pyInfo.Args
+    Write-Host "       Using Python: $exe"
 
-    & $exe @prefixArgs -c "import sys; assert sys.version_info >= (3, 12), f'Python 3.12+ required, got {sys.version}'"
+    $checkArgs = @($prefixArgs) + @("-c", "import sys; print(sys.version.split()[0]); sys.exit(0 if sys.version_info >= (3, 12) else 1)")
+    & $exe @checkArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Python 3.12 or newer is required."
     }
 
-    & $exe @prefixArgs -m venv $VenvDir
+    $venvArgs = @($prefixArgs) + @("-m", "venv", $VenvDir)
+    & $exe @venvArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to create virtual environment."
     }
@@ -133,6 +136,8 @@ if ($LASTEXITCODE -ne 0) {
 
 # 5. Pre-build primary book index
 Write-Host "[3/6] Indexing primary curriculum PDFs..."
+$env:PYTHONUTF8 = "1"
+$env:PYTHONIOENCODING = "utf-8"
 Push-Location $BackendDir
 try {
     if ($ForceReindex) {
@@ -183,14 +188,16 @@ $renderedXml = $renderedXml.Replace("{{LOG_DIR}}", (Escape-XmlValue $LogDir))
 Write-Host "[6/6] Registering and starting Windows Service '$ServiceName'..."
 $existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existingService) {
-    Write-Host "       Stopping existing service..."
-    try {
-        & $WinSWExe stop | Out-Null
+    if ($existingService.Status -ne "Stopped") {
+        Write-Host "       Stopping existing service..."
+        try {
+            & $WinSWExe stop | Out-Null
+        }
+        catch {
+            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Seconds 2
     }
-    catch {
-        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-    }
-    Start-Sleep -Seconds 2
     & $WinSWExe uninstall | Out-Null
     Start-Sleep -Seconds 2
 }

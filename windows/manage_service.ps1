@@ -82,6 +82,8 @@ switch ($Action) {
         if (-not (Test-Path $VenvPython)) {
             throw "Virtual environment Python not found: $VenvPython"
         }
+        $env:PYTHONUTF8 = "1"
+        $env:PYTHONIOENCODING = "utf-8"
         Push-Location $BackendDir
         try {
             & $VenvPython -m app.cli build-book-index --rebuild
