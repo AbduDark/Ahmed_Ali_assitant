@@ -40,17 +40,25 @@ function Test-PythonCandidate {
         [string[]]$PrefixArgs = @()
     )
     if (-not $ExePath -or -not (Test-Path $ExePath)) {
-        return $false
+        return "invalid"
     }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $argsList = @($PrefixArgs) + @("-c", "import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)")
-        $null = & $ExePath @argsList 2>$null
-        return ($LASTEXITCODE -eq 0)
+        $probeCode = "import sys; print('ok' if (sys.version_info >= (3, 12) and sys.maxsize > 2**32) else ('too_old' if sys.version_info < (3, 12) else '32bit'))"
+        $argsList = @($PrefixArgs) + @("-c", $probeCode)
+        $out = & $ExePath @argsList 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            return "invalid"
+        }
+        $status = ([string]$out).Trim()
+        if ($status -in @("ok", "32bit", "too_old")) {
+            return $status
+        }
+        return "invalid"
     }
     catch {
-        return $false
+        return "invalid"
     }
     finally {
         $ErrorActionPreference = $prevEap
@@ -64,43 +72,88 @@ function Resolve-PythonCommand {
         if (-not (Test-Path $RequestedPython)) {
             throw "Specified Python executable not found: $RequestedPython"
         }
+        $reqStatus = Test-PythonCandidate -ExePath $RequestedPython
+        if ($reqStatus -eq "32bit") {
+            throw "32-bit Python is not supported ($RequestedPython). PyMuPDF and tiktoken require 64-bit Python 3.12+ (amd64)."
+        }
+        if ($reqStatus -eq "too_old") {
+            throw "Python 3.12 or newer (64-bit) is required. Found older version at: $RequestedPython"
+        }
+        if ($reqStatus -ne "ok") {
+            throw "Specified Python executable is not valid: $RequestedPython"
+        }
         return @{ Exe = [string]$RequestedPython; Args = @() }
     }
 
+    $found32BitPath = $null
+
     foreach ($cmd in @(Get-Command "py.exe" -All -ErrorAction SilentlyContinue)) {
         $src = [string]$cmd.Source
-        if (Test-PythonCandidate -ExePath $src -PrefixArgs @("-3")) {
+        if ((Test-PythonCandidate -ExePath $src -PrefixArgs @("-3")) -eq "ok") {
             return @{ Exe = $src; Args = @("-3") }
         }
     }
 
+    $candidates = New-Object System.Collections.Generic.List[string]
+
     foreach ($cmd in @(Get-Command "python.exe" -All -ErrorAction SilentlyContinue)) {
         $src = [string]$cmd.Source
         if ($src -and ($src -notmatch "WindowsApps")) {
-            if (Test-PythonCandidate -ExePath $src) {
-                return @{ Exe = $src; Args = @() }
+            $candidates.Add($src)
+        }
+    }
+
+    foreach ($regRoot in @("HKLM:\Software\Python\PythonCore", "HKCU:\Software\Python\PythonCore")) {
+        if (Test-Path $regRoot) {
+            $verKeys = Get-ChildItem -Path $regRoot -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+            foreach ($vk in $verKeys) {
+                $instKey = Join-Path $vk.PSPath "InstallPath"
+                if (Test-Path $instKey) {
+                    $props = Get-ItemProperty -Path $instKey -ErrorAction SilentlyContinue
+                    if ($props.ExecutablePath) {
+                        $candidates.Add([string]$props.ExecutablePath)
+                    }
+                    elseif ($props.'(default)') {
+                        $candidates.Add((Join-Path ([string]$props.'(default)') "python.exe"))
+                    }
+                }
             }
         }
     }
 
-    $commonPaths = @(
-        "C:\Python314\python.exe",
-        "C:\Python313\python.exe",
-        "C:\Python312\python.exe",
-        "C:\Program Files\Python314\python.exe",
-        "C:\Program Files\Python313\python.exe",
-        "C:\Program Files\Python312\python.exe",
-        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python314\python.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe"),
-        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe")
+    $scanRoots = @(
+        "C:\Program Files",
+        "C:\",
+        (Join-Path $env:LOCALAPPDATA "Programs\Python")
     )
-    foreach ($candidate in $commonPaths) {
-        if (Test-PythonCandidate -ExePath $candidate) {
-            return @{ Exe = [string]$candidate; Args = @() }
+    foreach ($root in $scanRoots) {
+        if (Test-Path $root) {
+            $pyDirs = Get-ChildItem -Path $root -Directory -Filter "Python*" -ErrorAction SilentlyContinue | Sort-Object Name -Descending
+            foreach ($dir in $pyDirs) {
+                $candidates.Add((Join-Path $dir.FullName "python.exe"))
+            }
         }
     }
 
-    throw "Python 3.12+ was not found on PATH or standard directories. Install Python 3.12+ (with Add to PATH) or pass -PythonExe 'C:\Path\To\python.exe'."
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($candidate in $candidates) {
+        if (-not $candidate -or -not $seen.Add($candidate)) {
+            continue
+        }
+        $status = Test-PythonCandidate -ExePath $candidate
+        if ($status -eq "ok") {
+            return @{ Exe = [string]$candidate; Args = @() }
+        }
+        if ($status -eq "32bit" -and -not $found32BitPath) {
+            $found32BitPath = $candidate
+        }
+    }
+
+    if ($found32BitPath) {
+        throw "Only 32-bit Python was found ($found32BitPath). PyMuPDF and tiktoken require 64-bit Python 3.12+ (amd64). Install Python 3.12+ 64-bit and re-run."
+    }
+
+    throw "64-bit Python 3.12+ was not found on PATH or standard directories. Install Python 3.12+ (64-bit) or pass -PythonExe 'C:\Path\To\python.exe'."
 }
 
 function Escape-XmlValue {
@@ -110,7 +163,7 @@ function Escape-XmlValue {
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  BotAssistant - Windows BackgroundService Installer (v2)" -ForegroundColor Cyan
+Write-Host "  BotAssistant - Windows BackgroundService Installer (v3)" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -167,7 +220,7 @@ else {
 
 # 4. Install backend dependencies
 Write-Host "[2/6] Installing Python dependencies..."
-& $VenvPython -m pip install --upgrade pip
+& $VenvPython -m pip install --upgrade pip setuptools wheel
 if ($LASTEXITCODE -ne 0) {
     throw "pip upgrade failed."
 }
