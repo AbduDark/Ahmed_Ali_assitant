@@ -17,6 +17,27 @@ $VenvPython = Join-Path $BackendDir ".venv\Scripts\python.exe"
 $LogDir = Join-Path $ProjectRoot "logs"
 $WinSWExe = Join-Path $WindowsDir "BotAssistantService.exe"
 
+function Invoke-NativeCommand {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$ErrorMessage = "Command failed.",
+        [switch]$IgnoreExitCode
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $FilePath @Arguments
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if (-not $IgnoreExitCode -and $code -ne 0) {
+        throw "$ErrorMessage (exit code: $code)"
+    }
+}
+
 switch ($Action) {
     "status" {
         $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
@@ -28,7 +49,7 @@ switch ($Action) {
     }
     "start" {
         if (Test-Path $WinSWExe) {
-            & $WinSWExe start
+            Invoke-NativeCommand -FilePath $WinSWExe -Arguments @("start") -ErrorMessage "Failed to start service."
         }
         else {
             Start-Service -Name $ServiceName
@@ -37,7 +58,7 @@ switch ($Action) {
     }
     "stop" {
         if (Test-Path $WinSWExe) {
-            & $WinSWExe stop
+            Invoke-NativeCommand -FilePath $WinSWExe -Arguments @("stop") -ErrorMessage "Failed to stop service."
         }
         else {
             Stop-Service -Name $ServiceName -Force
@@ -46,7 +67,7 @@ switch ($Action) {
     }
     "restart" {
         if (Test-Path $WinSWExe) {
-            & $WinSWExe restart
+            Invoke-NativeCommand -FilePath $WinSWExe -Arguments @("restart") -ErrorMessage "Failed to restart service."
         }
         else {
             Restart-Service -Name $ServiceName -Force
@@ -86,7 +107,7 @@ switch ($Action) {
         $env:PYTHONIOENCODING = "utf-8"
         Push-Location $BackendDir
         try {
-            & $VenvPython -m app.cli build-book-index --rebuild
+            Invoke-NativeCommand -FilePath $VenvPython -Arguments @("-m", "app.cli", "build-book-index", "--rebuild") -ErrorMessage "Book reindex failed."
         }
         finally {
             Pop-Location
@@ -95,7 +116,7 @@ switch ($Action) {
         if ($svc -and $svc.Status -eq "Running") {
             Write-Host "Restarting service to load the updated index..."
             if (Test-Path $WinSWExe) {
-                & $WinSWExe restart
+                Invoke-NativeCommand -FilePath $WinSWExe -Arguments @("restart") -ErrorMessage "Failed to restart service."
             }
             else {
                 Restart-Service -Name $ServiceName -Force

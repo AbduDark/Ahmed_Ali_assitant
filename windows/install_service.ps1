@@ -156,6 +156,27 @@ function Resolve-PythonCommand {
     throw "64-bit Python 3.12+ was not found on PATH or standard directories. Install Python 3.12+ (64-bit) or pass -PythonExe 'C:\Path\To\python.exe'."
 }
 
+function Invoke-NativeCommand {
+    param(
+        [string]$FilePath,
+        [string[]]$Arguments = @(),
+        [string]$ErrorMessage = "Command failed.",
+        [switch]$IgnoreExitCode
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $FilePath @Arguments
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if (-not $IgnoreExitCode -and $code -ne 0) {
+        throw "$ErrorMessage (exit code: $code)"
+    }
+}
+
 function Escape-XmlValue {
     param([string]$Value)
     return [System.Security.SecurityElement]::Escape($Value)
@@ -163,7 +184,7 @@ function Escape-XmlValue {
 
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  BotAssistant - Windows BackgroundService Installer (v3)" -ForegroundColor Cyan
+Write-Host "  BotAssistant - Windows BackgroundService Installer (v4)" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -203,16 +224,10 @@ if (-not (Test-Path $VenvPython)) {
     Write-Host "       Using Python: $exe"
 
     $checkArgs = @($prefixArgs) + @("-c", "import sys; print(sys.version.split()[0]); sys.exit(0 if sys.version_info >= (3, 12) else 1)")
-    & $exe @checkArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "Python 3.12 or newer is required."
-    }
+    Invoke-NativeCommand -FilePath $exe -Arguments $checkArgs -ErrorMessage "Python 3.12 or newer is required."
 
     $venvArgs = @($prefixArgs) + @("-m", "venv", $VenvDir)
-    & $exe @venvArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to create virtual environment."
-    }
+    Invoke-NativeCommand -FilePath $exe -Arguments $venvArgs -ErrorMessage "Failed to create virtual environment."
 }
 else {
     Write-Host "[1/6] Using existing virtual environment: $VenvDir"
@@ -220,15 +235,8 @@ else {
 
 # 4. Install backend dependencies
 Write-Host "[2/6] Installing Python dependencies..."
-& $VenvPython -m pip install --upgrade pip setuptools wheel
-if ($LASTEXITCODE -ne 0) {
-    throw "pip upgrade failed."
-}
-
-& $VenvPython -m pip install -e $BackendDir
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to install backend package."
-}
+Invoke-NativeCommand -FilePath $VenvPython -Arguments @("-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel") -ErrorMessage "pip upgrade failed."
+Invoke-NativeCommand -FilePath $VenvPython -Arguments @("-m", "pip", "install", "-e", $BackendDir) -ErrorMessage "Failed to install backend package."
 
 # 5. Pre-build primary book index
 Write-Host "[3/6] Indexing primary curriculum PDFs..."
@@ -236,15 +244,11 @@ $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 Push-Location $BackendDir
 try {
+    $indexArgs = @("-m", "app.cli", "build-book-index")
     if ($ForceReindex) {
-        & $VenvPython -m app.cli build-book-index --rebuild
+        $indexArgs += "--rebuild"
     }
-    else {
-        & $VenvPython -m app.cli build-book-index
-    }
-    if ($LASTEXITCODE -ne 0) {
-        throw "Book index build failed."
-    }
+    Invoke-NativeCommand -FilePath $VenvPython -Arguments $indexArgs -ErrorMessage "Book index build failed."
 }
 finally {
     Pop-Location
@@ -286,29 +290,19 @@ $existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existingService) {
     if ($existingService.Status -ne "Stopped") {
         Write-Host "       Stopping existing service..."
-        try {
-            & $WinSWExe stop | Out-Null
-        }
-        catch {
-            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
-        }
+        Invoke-NativeCommand -FilePath $WinSWExe -Arguments @("stop") -IgnoreExitCode
+        Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
     }
-    & $WinSWExe uninstall | Out-Null
+    Invoke-NativeCommand -FilePath $WinSWExe -Arguments @("uninstall") -IgnoreExitCode
     Start-Sleep -Seconds 2
 }
 
-& $WinSWExe install
-if ($LASTEXITCODE -ne 0) {
-    throw "WinSW service installation failed."
-}
+Invoke-NativeCommand -FilePath $WinSWExe -Arguments @("install") -ErrorMessage "WinSW service installation failed."
 
-& sc.exe failure $ServiceName reset= 86400 actions= restart/10000/restart/30000/restart/60000 | Out-Null
+Invoke-NativeCommand -FilePath "sc.exe" -Arguments @("failure", $ServiceName, "reset=", "86400", "actions=", "restart/10000/restart/30000/restart/60000") -IgnoreExitCode
 
-& $WinSWExe start
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to start service $ServiceName. Check logs in $LogDir."
-}
+Invoke-NativeCommand -FilePath $WinSWExe -Arguments @("start") -ErrorMessage "Failed to start service $ServiceName. Check logs in $LogDir."
 
 Start-Sleep -Seconds 2
 $svc = Get-Service -Name $ServiceName
