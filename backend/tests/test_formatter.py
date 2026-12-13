@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from app.messaging.telegram.formatter import (
+    format_contact_message,
+    format_help_message,
     format_welcome_message,
     markdown_to_telegram_html,
     strip_markdown_to_plain,
@@ -60,7 +62,26 @@ def test_strip_markdown_to_plain_has_no_tags_or_symbols():
 
 
 def test_format_welcome_message_escapes_html():
-    """Ensure dynamic Telegram user names are HTML-escaped."""
+    """Ensure dynamic Telegram user names are HTML-escaped and include General Ahmed Ali persona."""
     msg = format_welcome_message("أحمد <script>&")
     assert "أحمد &lt;script&gt;&amp;" in msg
     assert "<b>كيفية الاستخدام:</b>" in msg
+    assert "الجنرال أحمد علي" in msg
+    assert "بطل البكالوريا" in msg
+    assert "01040854770" in msg
+    assert "01118905493" in msg
+    assert "مساعد تعليمي ذكي" not in msg
+    assert "مساعدك التعليمي" not in msg
+
+
+def test_format_help_and_contact_messages():
+    """Ensure help and contact messages reflect center/online classes and contact numbers."""
+    help_msg = format_help_message()
+    contact_msg = format_contact_message()
+
+    for msg in (help_msg, contact_msg):
+        assert "الجنرال أحمد علي" in msg
+        assert "سنتر وأونلاين" in msg
+        assert "01040854770" in msg
+        assert "01118905493" in msg
+        assert "مساعد تعليمي ذكي" not in msg

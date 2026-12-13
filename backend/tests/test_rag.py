@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from app.rag.citation import format_citations
-from app.rag.prompt_builder import PromptBuilder
+from app.rag.prompt_builder import PromptBuilder, is_meta_query_text
 from app.rag.retriever import RetrievedChunk
 from app.rag.validator import AnswerValidator, LOW_CONFIDENCE_MSG_AR
 
@@ -33,7 +33,10 @@ def test_prompt_builder():
 
     assert len(messages) == 2
     assert messages[0].role == "system"
-    assert "أنت مساعد تعليمي ذكي" in messages[0].content
+    assert "الجنرال أحمد علي" in messages[0].content
+    assert "01040854770" in messages[0].content
+    assert "01118905493" in messages[0].content
+    assert "سنتر وأونلاين" in messages[0].content
     assert "ممنوع تماماً ذكر أسماء المراجع" in messages[0].content
     assert "اشرح بأسلوب مبسط" in messages[0].content
     assert messages[1].role == "user"
@@ -56,6 +59,29 @@ def test_prompt_builder_fallback_when_no_book_chunks():
     assert len(messages) == 2
     assert "لم يتم العثور على فقرة مباشرة لهذا السؤال في الكتاب الأساسي" in messages[1].content
     assert "المراجع التاريخية المساندة" in messages[1].content
+
+
+def test_is_meta_query_text_and_prompt_builder():
+    """Verify identity/logistics queries are detected without catching historical questions."""
+    assert is_meta_query_text("أنت مين؟") is True
+    assert is_meta_query_text("مين أنت؟") is True
+    assert is_meta_query_text("المستر شغال سنتر أو أونلاين؟") is True
+    assert is_meta_query_text("أرقام التواصل إيه؟") is True
+    assert is_meta_query_text("السلام عليكم") is True
+
+    # Historical questions must NOT be flagged as meta queries
+    assert is_meta_query_text("من هو محمد علي؟") is False
+    assert is_meta_query_text("من هو أحمد عرابي؟") is False
+    assert is_meta_query_text("بم تفسر قيام ثورة 1919؟") is False
+
+    builder = PromptBuilder()
+    messages = builder.build(
+        question="المستر شغال سنتر أو أونلاين؟",
+        retrieved_chunks=[],
+        is_meta_query=True,
+    )
+    assert len(messages) == 2
+    assert "سؤال الطالب يخص الترحيب أو التعريف بالجنرال أحمد علي" in messages[1].content
 
 
 def test_answer_validator_no_chunks():

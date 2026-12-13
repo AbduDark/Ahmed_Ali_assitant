@@ -24,6 +24,7 @@ from app.core.logging import get_logger
 from app.core.rate_limiter import RateLimiter
 from app.database import async_session_factory
 from app.messaging.telegram.formatter import (
+    format_contact_message,
     format_error_message,
     format_help_message,
     format_welcome_message,
@@ -99,7 +100,7 @@ def get_rag_pipeline() -> RAGPipeline:
 QUICK_MENU_KEYBOARD = ReplyKeyboardMarkup(
     [
         [KeyboardButton("📚 المواد المتاحة"), KeyboardButton("❓ مساعدة")],
-        [KeyboardButton("🔄 محادثة جديدة")],
+        [KeyboardButton("📞 الحجز والتواصل"), KeyboardButton("🔄 محادثة جديدة")],
     ],
     resize_keyboard=True,
     is_persistent=True,
@@ -150,7 +151,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         except Exception as db_err:
             logger.warning(f"Database unavailable in /start handler, continuing without DB: {db_err}")
 
-    welcome_text = format_welcome_message(user.first_name or "طالب")
+    welcome_text = format_welcome_message(user.first_name or "")
     await update.message.reply_text(
         welcome_text,
         parse_mode=ParseMode.HTML,
@@ -165,6 +166,17 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     await update.message.reply_text(
         format_help_message(),
+        parse_mode=ParseMode.HTML,
+        reply_markup=QUICK_MENU_KEYBOARD,
+    )
+
+
+async def contact_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /contact command — show center/online class modes and contact numbers."""
+    if not update.message:
+        return
+    await update.message.reply_text(
+        format_contact_message(),
         parse_mode=ParseMode.HTML,
         reply_markup=QUICK_MENU_KEYBOARD,
     )
@@ -236,7 +248,7 @@ async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             logger.warning(f"Database unavailable in /cancel handler: {db_err}")
 
     await update.message.reply_text(
-        "✨ تم بدء جلسة محادثة جديدة بنجاح! تفضل بطرح سؤالك الجديد. 🎓",
+        "✨ تم فتح محادثة جديدة يا بطل! ابعت سؤالك في التاريخ وأنا معاك خطوة بخطوة. ⚔️🎓",
         reply_markup=QUICK_MENU_KEYBOARD,
     )
 
@@ -312,6 +324,9 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     elif question in ("❓ مساعدة", "مساعدة", "تعليمات"):
         await help_handler(update, context)
+        return
+    elif question in ("📞 الحجز والتواصل", "الحجز والتواصل", "تواصل معنا", "أرقام التواصل", "ارقام التواصل"):
+        await contact_handler(update, context)
         return
     elif question in ("🔄 محادثة جديدة", "محادثة جديدة", "مسح المحادثة"):
         await cancel_handler(update, context)

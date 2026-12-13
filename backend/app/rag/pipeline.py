@@ -17,7 +17,7 @@ from app.models.instruction import TeacherInstruction
 from app.rag.book_index import get_book_index, tokenize_arabic
 from app.rag.citation import extract_citation_data
 from app.rag.embedder import EmbeddingService
-from app.rag.prompt_builder import PromptBuilder
+from app.rag.prompt_builder import PromptBuilder, is_meta_query_text
 from app.rag.retriever import HybridRetriever, RetrievedChunk
 from app.rag.validator import AnswerValidator
 
@@ -104,36 +104,46 @@ class RAGPipeline:
         start_time = time.monotonic()
 
         try:
-            retrieval_query = self._build_retrieval_query(question, conversation_history)
+            is_meta_query = is_meta_query_text(question)
 
-            # Step 1a: Search the primary curriculum PDF book FIRST
-            book_chunks = await asyncio.to_thread(
-                get_book_index().search,
-                retrieval_query,
-                top_k=settings.book_top_k,
-            )
-
-            # Step 1b: Optionally retrieve DB supporting chunks, corrections, and instructions
+            book_chunks: list[RetrievedChunk] = []
             db_chunks: list[RetrievedChunk] = []
             corrections: list[dict] = []
             teacher_instructions: list[str] = []
 
-            if db is not None:
-                try:
-                    retriever = self._get_retriever()
-                    retrieval_result = await retriever.retrieve(
-                        retrieval_query,
-                        db,
-                        subject_id=subject_id,
-                        unit_id=unit_id,
-                        lesson_id=lesson_id,
-                        exclude_filenames=settings.book_pdf_files_list,
-                    )
-                    db_chunks = retrieval_result.chunks
-                    corrections = retrieval_result.corrections
-                    teacher_instructions = await self._load_instructions(db)
-                except Exception as db_err:
-                    logger.warning(f"Database retrieval skipped/failed: {db_err}")
+            if is_meta_query:
+                if db is not None:
+                    try:
+                        teacher_instructions = await self._load_instructions(db)
+                    except Exception as db_err:
+                        logger.warning(f"Database instruction load skipped/failed: {db_err}")
+            else:
+                retrieval_query = self._build_retrieval_query(question, conversation_history)
+
+                # Step 1a: Search the primary curriculum PDF book FIRST
+                book_chunks = await asyncio.to_thread(
+                    get_book_index().search,
+                    retrieval_query,
+                    top_k=settings.book_top_k,
+                )
+
+                # Step 1b: Optionally retrieve DB supporting chunks, corrections, and instructions
+                if db is not None:
+                    try:
+                        retriever = self._get_retriever()
+                        retrieval_result = await retriever.retrieve(
+                            retrieval_query,
+                            db,
+                            subject_id=subject_id,
+                            unit_id=unit_id,
+                            lesson_id=lesson_id,
+                            exclude_filenames=settings.book_pdf_files_list,
+                        )
+                        db_chunks = retrieval_result.chunks
+                        corrections = retrieval_result.corrections
+                        teacher_instructions = await self._load_instructions(db)
+                    except Exception as db_err:
+                        logger.warning(f"Database retrieval skipped/failed: {db_err}")
 
             all_chunks = book_chunks + db_chunks
 
@@ -145,6 +155,7 @@ class RAGPipeline:
                 teacher_corrections=corrections,
                 conversation_history=conversation_history,
                 conversation_summary=conversation_summary,
+                is_meta_query=is_meta_query,
             )
 
             # Step 4: Generate answer

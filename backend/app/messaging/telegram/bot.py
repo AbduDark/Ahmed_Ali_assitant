@@ -11,6 +11,7 @@ from app.messaging.base import MessagingProvider
 from app.messaging.telegram.handlers import (
     callback_query_handler,
     cancel_handler,
+    contact_handler,
     help_handler,
     message_handler,
     start_handler,
@@ -57,6 +58,7 @@ class TelegramBot(MessagingProvider):
         # Register handlers
         self._app.add_handler(CommandHandler("start", start_handler))
         self._app.add_handler(CommandHandler("help", help_handler))
+        self._app.add_handler(CommandHandler("contact", contact_handler))
         self._app.add_handler(CommandHandler("subjects", subjects_handler))
         self._app.add_handler(CommandHandler("cancel", cancel_handler))
 
