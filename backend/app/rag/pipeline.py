@@ -158,9 +158,10 @@ class RAGPipeline:
                 is_meta_query=is_meta_query,
             )
 
-            # Step 4: Generate answer
+            # Step 4: Generate answer (higher temperature for natural conversational variety on meta/greeting turns)
             chain = self._get_failover_chain()
-            ai_response = await chain.generate(messages, temperature=0.3, max_tokens=2048)
+            temperature = 0.75 if is_meta_query else 0.3
+            ai_response = await chain.generate(messages, temperature=temperature, max_tokens=2048)
 
             # Step 5: Validate answer
             validated_answer, confidence, is_grounded = self.validator.validate(
@@ -243,6 +244,13 @@ class RAGPipeline:
                 answer="عذراً، حدث خطأ أثناء معالجة سؤالك. يرجى المحاولة مرة أخرى.",
                 latency_ms=latency_ms,
             )
+
+    async def generate_welcome(self, first_name: str = "") -> str:
+        """Generate a fresh, conversational welcome message via AI."""
+        messages = self.prompt_builder.build_welcome_prompt(first_name)
+        chain = self._get_failover_chain()
+        ai_response = await chain.generate(messages, temperature=0.85, max_tokens=500)
+        return ai_response.content.strip()
 
     async def _load_instructions(self, db: AsyncSession) -> list[str]:
         """Load active teacher instructions."""

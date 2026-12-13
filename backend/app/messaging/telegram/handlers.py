@@ -151,12 +151,37 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         except Exception as db_err:
             logger.warning(f"Database unavailable in /start handler, continuing without DB: {db_err}")
 
-    welcome_text = format_welcome_message(user.first_name or "")
-    await update.message.reply_text(
-        welcome_text,
-        parse_mode=ParseMode.HTML,
-        reply_markup=QUICK_MENU_KEYBOARD,
-    )
+    welcome_html = ""
+    try:
+        await update.message.chat.send_action(ChatAction.TYPING)
+        rag = get_rag_pipeline()
+        raw_welcome = await asyncio.wait_for(
+            rag.generate_welcome(user.first_name or ""),
+            timeout=6.0,
+        )
+        if raw_welcome and not any(
+            banned in raw_welcome
+            for banned in ("مساعد ذكي", "مساعد تعليمي ذكي", "ذكاء اصطناعي", "نموذج لغوي")
+        ):
+            welcome_html = markdown_to_telegram_html(strip_reference_blocks(raw_welcome))
+    except Exception as welcome_err:
+        logger.warning(f"Dynamic /start welcome fell back to template: {welcome_err}")
+
+    if not welcome_html:
+        welcome_html = format_welcome_message(user.first_name or "")
+
+    try:
+        await update.message.reply_text(
+            welcome_html,
+            parse_mode=ParseMode.HTML,
+            reply_markup=QUICK_MENU_KEYBOARD,
+        )
+    except Exception as html_err:
+        logger.warning(f"HTML formatting failed on /start welcome: {html_err}. Sending plain text.")
+        await update.message.reply_text(
+            strip_markdown_to_plain(welcome_html),
+            reply_markup=QUICK_MENU_KEYBOARD,
+        )
     logger.info(f"Student started bot: {user.id} ({user.first_name})")
 
 

@@ -81,7 +81,16 @@ def test_is_meta_query_text_and_prompt_builder():
         is_meta_query=True,
     )
     assert len(messages) == 2
-    assert "سؤال الطالب يخص الترحيب أو التعريف بالجنرال أحمد علي" in messages[1].content
+    assert "رسالة الطالب تفاعلية" in messages[1].content
+    assert "بصياغة متجددة غير مكررة" in messages[1].content
+
+    welcome_msgs = builder.build_welcome_prompt("عمر")
+    assert len(welcome_msgs) == 2
+    assert "الجنرال أحمد علي" in welcome_msgs[0].content
+    assert "01040854770" in welcome_msgs[0].content
+    assert "01118905493" in welcome_msgs[0].content
+    assert "سنتر وأونلاين" in welcome_msgs[0].content
+    assert "عمر" in welcome_msgs[1].content
 
 
 def test_answer_validator_no_chunks():
